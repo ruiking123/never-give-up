@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover, maximum-scale=1.0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#FFB6C1">
+<title>永不言弃</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body {
+  width:100%; height:100%; overflow:hidden;
+  background:#2d1020; font-family:'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+  touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+  user-select:none; -webkit-user-select:none;
+}
+#container {
+  position:fixed; top:0; left:0; width:100vw; height:100vh;
+  display:flex; align-items:center; justify-content:center;
+  background:linear-gradient(135deg, #3d1a2d, #1a0a14);
+  overflow:hidden;
+}
+canvas {
+  display:block; border-radius:8px;
+  box-shadow:0 0 40px rgba(255,105,180,0.3), 0 0 80px rgba(255,105,180,0.1);
+}
+#rotate-hint {
+  display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%);
+  color:#FFB6C1; font-size:18px; text-align:center; z-index:1000; pointer-events:none;
+}
+#rotate-hint .icon { font-size:48px; display:block; margin-bottom:12px; animation:rotateHint 1.5s ease-in-out infinite; }
+@keyframes rotateHint { 0%,100%{transform:rotate(0deg)} 50%{transform:rotate(90deg)} }
+@media (orientation:portrait) and (max-width:500px) {
+  #rotate-hint { display:block; }
+}
+</style>
+</head>
+<body>
+<div id="container"><canvas id="c"></canvas></div>
+<div id="rotate-hint"><span class="icon">📱</span>请旋转手机横屏游玩</div>
+
+<script>
+// ============ CANVAS SETUP ============
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 800, H = 450;
+const GROUND_Y = 365;
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+function resize() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 300));
+resize();
+
+// ============ AUDIO (Web Audio API) ============
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+function playTone(freq, duration, type='square', vol=0.08) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type; osc.frequency.setValueAtTime(freq, t);
+  gain.gain.setValueAtTime(vol, t); gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.start(t); osc.stop(t + duration);
+}
+function sfxJump() { playTone(600, 0.12, 'square', 0.06); playTone(900, 0.08, 'square', 0.04); }
+function sfxDoubleJump() { playTone(800, 0.1, 'square', 0.05); playTone(1200, 0.06, 'square', 0.04); }
+function sfxDie() { playTone(150, 0.3, 'sawtooth', 0.1); playTone(80, 0.4, 'triangle', 0.08); }
+function sfxComplete() {
+  [523,659,784,1047].forEach((f,i) => setTimeout(() => playTone(f, 0.2, 'square', 0.07), i*100));
+}
+function sfxClick() { playTone(1000, 0.05, 'sine', 0.04); }
+
+// ============ SAVE SYSTEM ============
+const SAVE_KEY = 'neverGiveUp_save_v2';
+function loadSave() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch(e) {}
+  return { unlocked: 1, bestScores: {} };
+}
+function saveGame(data) {
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(data)); } catch(e) {}
+}
+let saveData = loadSave();
+
+// ============ LEVEL DEFINITIONS ============
+const LEVELS = [
+  { id:1, name:'初入险境', dist:4000, speed:3.5, types:['spike_small'], spawnRate:0.015, minGap:280, desc:'熟悉基本跳跃' },
+  { id:2, name:'小试牛刀', dist:5500, speed:4.0, types:['spike_small','spike_tall'], spawnRate:0.018, minGap:260, desc:'出现更高的尖刺' },
+  { id:3, name:'步步惊心', dist:7000, speed:4.5, types:['spike_small','spike_tall','pit'], spawnRate:0.020, minGap:250, desc:'小心地上的坑洞' },
+  { id:4, name:'荆棘之路', dist:8500, speed:5.0, types:['spike_small','spike_tall','pit','barrier'], spawnRate:0.022, minGap:240, desc:'所有陷阱类型登场' },
+  { id:5, name:'险象环生', dist:10000, speed:5.5, types:['spike_small','spike_tall','pit','barrier'], spawnRate:0.025, minGap:220, desc:'陷阱更加密集' },
+  { id:6, name:'疾风劲跑', dist:11500, speed:6.0, types:['spike_small','spike_tall','pit','barrier'], spawnRate:0.028, minGap:200, desc:'速度加快' },
+  { id:7, name:'危机四伏', dist:13500, speed:6.5, types:['spike_small','spike_tall','pit','barrier','double'], spawnRate:0.030, minGap:190, desc:'连续陷阱出现' },
+  { id:8, name:'极限挑战', dist:15500, speed:7.0, types:['spike_small','spike_tall','pit','barrier','double'], spawnRate:0.033, minGap:180, desc:'反应速度的考验' },
+  { id:9, name:'绝地求生', dist:18000, speed:7.5, types:['spike_small','spike_tall','pit','barrier','double'], spawnRate:0.036, minGap:170, desc:'只有最强者能通过' },
+  { id:10,name:'永不言弃', dist:21000, speed:8.0, types:['spike_small','spike_tall','pit','barrier','double'], spawnRate:0.040, minGap:160, desc:'最终挑战！' },
+];
+
+// ============ GAME STATE ============
+const STATE = { MENU:0, LEVEL_SELECT:1, PLAYING:2, PAUSED:3, COMPLETE:4, GAMEOVER:5 };
+let state = STATE.MENU;
+let currentLevel = 1;
+let distance = 0, targetDist = 0;
+let speed = 3.5;
+let score = 0;
+let player, obstacles, particles, bgElements;
+let spawnTimer = 0, spawnGap = 0;
+let frameCount = 0;
+let shakeTimer = 0, shakeIntensity = 0;
+let flashAlpha = 0;
+let safeZoneTimer = 0;
+
+// Buttons (set each frame based on state)
+let buttons = [];
+
+// ============ PLAYER ============
+function createPlayer() {
+  return {
+    x: 140, y: GROUND_Y, w: 40, h: 40,
+    vy: 0, grounded: true, canDouble: true,
+    animT: 0, runFrame: 0,
+    trail: [], // for motion trail
+  };
+}
+
+// ============ OBSTACLE GENERATION ============
+function createObstacle(type, x) {
+  const base = { x, type, passed:false };
+  switch(type) {
+    case 'spike_small': return {...base, w:36, h:35, groundBased:true};
+    case 'spike_tall':  return {...base, w:40, h:70, groundBased:true};
+    case 'pit':         return {...base, w:90, h:20, groundBased:false, pitY:GROUND_Y};
+    case 'barrier':     return {...base, w:44, h:85, groundBased:true};
+    case 'double':      return {...base, w:100, h:40, groundBased:true, isDouble:true};
+    default: return {...base, w:36, h:35, groundBased:true};
+  }
+}
+
+function spawnObstacle(levelDef) {
+  const types = levelDef.types;
+  const type = types[Math.floor(Math.random() * types.length)];
+  return createObstacle(type, W + 60 + Math.random() * 150);
+}
+
+// ============ PARTICLES ============
+function spawnParticles(x, y, count, color, spread, life) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * spread,
+      vy: (Math.random() - 0.8) * spread * 1.5,
+      life: life + Math.random() * life * 0.5,
+      maxLife: life * 1.5,
+      color, size: 2 + Math.random() * 3
+    });
+  }
+}
+
+// ============ BACKGROUND ELEMENTS ============
+function generateBgElements() {
+  // Far mountains
+  const farMountains = [];
+  let mx = 0;
+  while (mx < W + 400) {
+    farMountains.push({ x: mx, h: 60 + Math.random() * 80, w: 120 + Math.random() * 180 });
+    mx += 60 + Math.random() * 100;
+  }
+  // Near hills
+  const nearHills = [];
+  mx = 0;
+  while (mx < W + 400) {
+    nearHills.push({ x: mx, h: 30 + Math.random() * 50, w: 80 + Math.random() * 120 });
+    mx += 40 + Math.random() * 80;
+  }
+  // Clouds
+  const clouds = [];
+  for (let i = 0; i < 8; i++) {
+    clouds.push({ x: Math.random() * W, y: 20 + Math.random() * 120, w: 60 + Math.random() * 100, speed: 0.2 + Math.random() * 0.4 });
+  }
+  // Ground decorations
+  const groundDeco = [];
+  for (let i = 0; i < 20; i++) {
+    groundDeco.push({ x: Math.random() * W, type: Math.random() < 0.6 ? 'grass' : 'flower' });
+  }
+  return { farMountains, nearHills, clouds, groundDeco, scrollOffset: 0 };
+}
+
+// ============ GAME INIT ============
+function initLevel(levelId) {
+  currentLevel = levelId;
+  const lv = LEVELS[levelId - 1];
+  targetDist = lv.dist;
+  speed = lv.speed;
+  distance = 0;
+  score = 0;
+  player = createPlayer();
+  obstacles = [];
+  particles = [];
+  bgElements = generateBgElements();
+  spawnTimer = 0;
+  spawnGap = 0;
+  frameCount = 0;
+  shakeTimer = 0; shakeIntensity = 0;
+  flashAlpha = 0;
+  safeZoneTimer = 90; // ~1.5s safe start
+  buttons = [];
+  state = STATE.PLAYING;
+}
+
+// ============ UPDATE ============
+function update() {
+  if (state !== STATE.PLAYING) return;
+  frameCount++;
+
+  // Safe zone
+  if (safeZoneTimer > 0) safeZoneTimer--;
+
+  // Shake decay
+  if (shakeTimer > 0) shakeTimer--;
+  if (flashAlpha > 0) flashAlpha -= 0.05;
+
+  // Update distance & speed ramp within level
+  const levelDef = LEVELS[currentLevel - 1];
+  const progress = distance / targetDist;
+  const speedRamp = 1 + progress * 0.3; // up to 30% faster at end
+  const curSpeed = speed * speedRamp;
+  distance += curSpeed;
+
+  // Scroll background
+  bgElements.scrollOffset += curSpeed;
+  bgElements.clouds.forEach(c => { c.x -= c.speed; if (c.x < -c.w) { c.x = W + 50; c.y = 20 + Math.random() * 120; } });
+  bgElements.groundDeco.forEach(d => { d.x -= curSpeed; if (d.x < -20) d.x = W + Math.random() * 40; });
+
+  // Move obstacles
+  for (let obs of obstacles) {
+    obs.x -= curSpeed;
+  }
+  // Remove off-screen obstacles
+  obstacles = obstacles.filter(o => o.x > -100);
+
+  // Spawn obstacles
+  spawnGap++;
+  const gapFrames = levelDef.minGap / curSpeed;
+  if (safeZoneTimer <= 0 && spawnGap >= gapFrames && Math.random() < levelDef.spawnRate) {
+    // Small chance of double trouble in higher levels
+    obstacles.push(spawnObstacle(levelDef));
+    spawnGap = 0;
+  }
+
+  // Update player
+  const p = player;
+  const gravity = 0.75;
+  if (!p.grounded) {
+    p.vy += gravity;
+    p.y += p.vy;
+    if (p.y >= GROUND_Y) {
+      p.y = GROUND_Y;
+      p.vy = 0;
+      p.grounded = true;
+      p.canDouble = true;
+      spawnParticles(p.x, GROUND_Y, 4, '#FFD0E0', 3, 15);
+    }
+  }
+  p.animT += 0.15;
+  // Update trail
+  p.trail.push({x: p.x, y: p.y, life: 5});
+  if (p.trail.length > 8) p.trail.shift();
+  p.trail.forEach(t => t.life--);
+  p.trail = p.trail.filter(t => t.life > 0);
+
+  // Update particles
+  particles.forEach(pt => { pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.1; pt.life--; });
+  particles = particles.filter(pt => pt.life > 0);
+
+  // Check collision
+  checkCollisions();
+
+  // Check level complete
+  if (distance >= targetDist && state === STATE.PLAYING) {
+    completeLevel();
+  }
+}
+
+function checkCollisions() {
+  const p = player;
+  const px = p.x - p.w/2;
+  const py = p.y - p.h;
+  const pw = p.w;
+  const ph = p.h;
+
+  for (let obs of obstacles) {
+    if (obs.passed) continue;
+
+    if (obs.type === 'pit') {
+      // Pit: only dangerous when on ground and overlapping the pit horizontally
+      if (p.grounded && p.x > obs.x + 8 && p.x < obs.x + obs.w - 8) {
+        die();
+        return;
+      }
+      // Mark as passed once player is past it
+      if (p.x > obs.x + obs.w) obs.passed = true;
+      continue;
+    }
+
+    // Ground-based obstacles: check bounding box collision
+    let ox = obs.x;
+    let oy = GROUND_Y - obs.h;
+    let ow = obs.w;
+    let oh = obs.h;
+
+    if (obs.isDouble) {
+      // Double obstacle: two spikes side by side with a gap
+      const spikeW = 32;
+      // First spike
+      if (rectsOverlap(px, py, pw, ph, obs.x, GROUND_Y - obs.h, spikeW, obs.h)) {
+        die(); return;
+      }
+      // Second spike
+      if (rectsOverlap(px, py, pw, ph, obs.x + obs.w - spikeW, GROUND_Y - obs.h, spikeW, obs.h)) {
+        die(); return;
+      }
+      if (p.x > obs.x + obs.w) obs.passed = true;
+      continue;
+    }
+
+    // Shrink hitboxes slightly for fairness
+    const margin = 4;
+    if (rectsOverlap(px + margin, py + margin, pw - margin*2, ph - margin*2,
+                     ox + margin, oy + margin, ow - margin*2, oh - margin*2)) {
+      die();
+      return;
+    }
+    if (p.x > obs.x + obs.w) obs.passed = true;
+  }
+}
+
+function rectsOverlap(x1,y1,w1,h1, x2,y2,w2,h2) {
+  return x1 < x2+w2 && x1+w1 > x2 && y1 < y2+h2 && y1+h1 > y2;
+}
+
+function die() {
+  if (state !== STATE.PLAYING) return;
+  state = STATE.GAMEOVER;
+  shakeTimer = 20; shakeIntensity = 6;
+  flashAlpha = 0.6;
+  spawnParticles(player.x, player.y - player.h/2, 25, '#FF6B8A', 8, 30);
+  sfxDie();
+  // Update best score for this level
+  const lvId = currentLevel;
+  if (!saveData.bestScores[lvId] || score > saveData.bestScores[lvId]) {
+    saveData.bestScores[lvId] = Math.floor(score);
+    saveGame(saveData);
+  }
+}
+
+function completeLevel() {
+  state = STATE.COMPLETE;
+  flashAlpha = 0.4;
+  const lvId = currentLevel;
+  const finalScore = Math.floor(distance);
+  score = finalScore;
+  spawnParticles(player.x, player.y - player.h/2, 40, '#FFD700', 10, 50);
+  sfxComplete();
+  // Save progress
+  if (!saveData.bestScores[lvId] || finalScore > saveData.bestScores[lvId]) {
+    saveData.bestScores[lvId] = finalScore;
+  }
+  if (lvId >= saveData.unlocked && lvId < 10) {
+    saveData.unlocked = lvId + 1;
+  }
+  saveGame(saveData);
+}
+
+// ============ INPUT ============
+function doJump() {
+  if (state !== STATE.PLAYING) return;
+  initAudio();
+  const p = player;
+  if (p.grounded) {
+    p.vy = -13.5;
+    p.grounded = false;
+    p.canDouble = true;
+    sfxJump();
+    spawnParticles(p.x, GROUND_Y, 6, '#FFFFFF', 4, 12);
+  } else if (p.canDouble) {
+    p.vy = -10;
+    p.canDouble = false;
+    sfxDoubleJump();
+    spawnParticles(p.x, p.y, 8, '#FFB6C1', 5, 15);
+  }
+}
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  initAudio();
+  if (state === STATE.PLAYING) {
+    doJump();
+  } else {
+    handleScreenTap(e.touches[0].clientX, e.touches[0].clientY);
+  }
+}, {passive: false});
+
+canvas.addEventListener('click', e => {
+  initAudio();
+  if (state === STATE.PLAYING) {
+    doJump();
+  } else {
+    handleScreenTap(e.clientX, e.clientY);
+  }
+});
+
+// Keyboard for desktop testing
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    initAudio();
+    if (state === STATE.PLAYING) {
+      doJump();
+    }
+  } else if (e.code === 'Escape' || e.code === 'KeyP') {
+    if (state === STATE.PLAYING) togglePause();
+    else if (state === STATE.PAUSED) togglePause();
+  }
+});
+
+function handleScreenTap(clientX, clientY) {
+  // Convert screen coords to canvas coords
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const cx = (clientX - rect.left) * scaleX;
+  const cy = (clientY - rect.top) * scaleY;
+
+  // Check buttons
+  for (let btn of buttons) {
+    if (cx >= btn.x && cx <= btn.x + btn.w && cy >= btn.y && cy <= btn.y + btn.h) {
+      sfxClick();
+      if (btn.action) btn.action();
+      return;
+    }
+  }
+}
+
+function togglePause() {
+  if (state === STATE.PLAYING) { state = STATE.PAUSED; }
+  else if (state === STATE.PAUSED) { state = STATE.PLAYING; }
+}
+
+// ============ RENDER ============
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Screen shake
+  let sx = 0, sy = 0;
+  if (shakeTimer > 0) {
+    sx = (Math.random() - 0.5) * shakeIntensity * (shakeTimer / 20);
+    sy = (Math.random() - 0.5) * shakeIntensity * (shakeTimer / 20);
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  drawBackground();
+  if (state === STATE.PLAYING || state === STATE.PAUSED || state === STATE.COMPLETE || state === STATE.GAMEOVER) {
+    drawObstacles();
+    drawPlayer();
+    drawParticles();
+    drawHUD();
+  }
+  ctx.restore();
+
+  // Flash overlay
+  if (flashAlpha > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${flashAlpha})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // UI Overlays
+  buttons = [];
+  switch(state) {
+    case STATE.MENU: drawMenu(); break;
+    case STATE.LEVEL_SELECT: drawLevelSelect(); break;
+    case STATE.PAUSED: drawPause(); break;
+    case STATE.COMPLETE: drawComplete(); break;
+    case STATE.GAMEOVER: drawGameOver(); break;
+  }
+}
+
+// ---- BACKGROUND ----
+function drawBackground() {
+  // Sky gradient
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  skyGrad.addColorStop(0, '#FFE4F0');
+  skyGrad.addColorStop(0.3, '#FFD8E8');
+  skyGrad.addColorStop(0.7, '#FFCCDE');
+  skyGrad.addColorStop(1, '#F0C0D0');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, GROUND_Y);
+
+  // Stars/twinkles in upper sky
+  const starSeed = 42;
+  for (let i = 0; i < 15; i++) {
+    const sx = ((i * 137 + starSeed) % W + bgElements.scrollOffset * 0.02) % W;
+    const sy = 10 + ((i * 97) % 80);
+    const twinkle = 0.3 + 0.3 * Math.sin(frameCount * 0.03 + i);
+    ctx.fillStyle = `rgba(255,255,255,${twinkle})`;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Far mountains (parallax 0.2)
+  ctx.fillStyle = '#E8B8D0';
+  const fmOffset = bgElements.scrollOffset * 0.2;
+  drawMountainRange(ctx, bgElements.farMountains, fmOffset, GROUND_Y, '#E8B8D0', '#D4A0B8');
+
+  // Near hills (parallax 0.5)
+  const nhOffset = bgElements.scrollOffset * 0.5;
+  drawHillRange(ctx, bgElements.nearHills, nhOffset, GROUND_Y, '#D490A8', '#C07890');
+
+  // Clouds (parallax from their own speed)
+  bgElements.clouds.forEach(c => {
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    drawCloud(ctx, c.x, c.y, c.w);
+  });
+
+  // Ground
+  const gndGrad = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  gndGrad.addColorStop(0, '#C07890');
+  gndGrad.addColorStop(0.15, '#B06880');
+  gndGrad.addColorStop(1, '#8B4A60');
+  ctx.fillStyle = gndGrad;
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+
+  // Ground surface line
+  ctx.strokeStyle = '#D490A8';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y);
+  ctx.lineTo(W, GROUND_Y);
+  ctx.stroke();
+
+  // Ground decorations (scroll)
+  bgElements.groundDeco.forEach(d => {
+    if (d.x > -10 && d.x < W + 10) {
+      if (d.type === 'grass') {
+        ctx.strokeStyle = '#9B5A70';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(d.x, GROUND_Y);
+        ctx.lineTo(d.x - 3, GROUND_Y - 8);
+        ctx.moveTo(d.x, GROUND_Y);
+        ctx.lineTo(d.x + 2, GROUND_Y - 6);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = '#FFD0E0';
+        ctx.beginPath();
+        ctx.arc(d.x, GROUND_Y - 4, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  });
+
+  // Pit rendering (if any active)
+  if (state === STATE.PLAYING || state === STATE.PAUSED || state === STATE.GAMEOVER) {
+    obstacles.forEach(obs => {
+      if (obs.type === 'pit' && obs.x > -20 && obs.x < W + 20) {
+        // Draw pit as dark hole
+        const pitGrad = ctx.createLinearGradient(0, GROUND_Y, 0, GROUND_Y + 30);
+        pitGrad.addColorStop(0, '#2D1015');
+        pitGrad.addColorStop(1, '#4A2530');
+        ctx.fillStyle = pitGrad;
+        ctx.fillRect(obs.x + 4, GROUND_Y, obs.w - 8, 30);
+
+        // Pit edges
+        ctx.strokeStyle = '#6B3A48';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(obs.x + 4, GROUND_Y);
+        ctx.lineTo(obs.x + 8, GROUND_Y + 30);
+        ctx.moveTo(obs.x + obs.w - 4, GROUND_Y);
+        ctx.lineTo(obs.x + obs.w - 8, GROUND_Y + 30);
+        ctx.stroke();
+
+        // Cover the ground line over pit
+        ctx.strokeStyle = '#2D1015';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(obs.x + 4, GROUND_Y);
+        ctx.lineTo(obs.x + obs.w - 4, GROUND_Y);
+        ctx.stroke();
+      }
+    });
+  }
+}
+
+function drawMountainRange(ctx, peaks, offset, baseY, color1, color2) {
+  ctx.fillStyle = color1;
+  ctx.beginPath();
+  ctx.moveTo(0, baseY);
+  for (let i = 0; i <= W + 400; i += 2) {
+    let h = 0;
+    const wx = i + offset;
+    for (let p of peaks) {
+      const dist = Math.abs(wx - p.x);
+      if (dist < p.w) {
+        const factor = 1 - dist / p.w;
+        h = Math.max(h, p.h * Math.sin(factor * Math.PI));
+      }
+    }
+    ctx.lineTo(i, baseY - h);
+  }
+  ctx.lineTo(W, baseY);
+  ctx.closePath();
+  ctx.fill();
+
+  // Lighter highlights
+  ctx.fillStyle = color2;
+  ctx.beginPath();
+  ctx.moveTo(0, baseY);
+  for (let i = 0; i <= W + 400; i += 2) {
+    let h = 0;
+    const wx = i + offset;
+    for (let p of peaks) {
+      const dist = Math.abs(wx - p.x);
+      if (dist < p.w) {
+        const factor = 1 - dist / p.w;
+        h = Math.max(h, p.h * 0.6 * Math.sin(factor * Math.PI));
+      }
+    }
+    ctx.lineTo(i, baseY - h * 0.7);
+  }
+  ctx.lineTo(W, baseY);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawHillRange(ctx, hills, offset, baseY, color1, color2) {
+  ctx.fillStyle = color1;
+  ctx.beginPath();
+  ctx.moveTo(0, baseY);
+  for (let i = 0; i <= W + 400; i += 2) {
+    let h = 0;
+    const wx = i + offset;
+    for (let hh of hills) {
+      const dist = Math.abs(wx - hh.x);
+      if (dist < hh.w) {
+        const factor = 1 - dist / hh.w;
+        h = Math.max(h, hh.h * Math.sin(factor * Math.PI));
+      }
+    }
+    ctx.lineTo(i, baseY - h);
+  }
+  ctx.lineTo(W, baseY);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawCloud(ctx, x, y, w) {
+  const h = w * 0.35;
+  ctx.beginPath();
+  ctx.arc(x, y + h * 0.3, h * 0.5, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.25, y, h * 0.6, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.5, y + h * 0.2, h * 0.55, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.7, y + h * 0.1, h * 0.45, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.85, y + h * 0.3, h * 0.4, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ---- OBSTACLES ----
+function drawObstacles() {
+  obstacles.forEach(obs => {
+    if (obs.x < -80 || obs.x > W + 80) return;
+    ctx.save();
+
+    if (obs.type === 'pit') return; // Drawn in background
+
+    if (obs.isDouble) {
+      drawSpike(ctx, obs.x + 5, GROUND_Y, 30, obs.h, '#8B1A2B', '#A52A3B');
+      drawSpike(ctx, obs.x + obs.w - 35, GROUND_Y, 30, obs.h, '#8B1A2B', '#A52A3B');
+    } else if (obs.type === 'spike_small' || obs.type === 'spike_tall') {
+      const h = obs.h;
+      drawSpike(ctx, obs.x + obs.w/2, GROUND_Y, obs.w, h, '#8B1A2B', '#A52A3B');
+    } else if (obs.type === 'barrier') {
+      // Tall rectangular barrier
+      const barGrad = ctx.createLinearGradient(obs.x, 0, obs.x + obs.w, 0);
+      barGrad.addColorStop(0, '#7A1525');
+      barGrad.addColorStop(0.5, '#9B2035');
+      barGrad.addColorStop(1, '#6A1020');
+      ctx.fillStyle = barGrad;
+      ctx.fillRect(obs.x, GROUND_Y - obs.h, obs.w, obs.h);
+      // Warning stripes
+      ctx.fillStyle = '#FFD700';
+      for (let sy = GROUND_Y - obs.h + 8; sy < GROUND_Y; sy += 14) {
+        ctx.fillRect(obs.x, sy, obs.w, 6);
+      }
+      ctx.strokeStyle = '#4A0A15';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(obs.x, GROUND_Y - obs.h, obs.w, obs.h);
+    }
+    ctx.restore();
+  });
+}
+
+function drawSpike(ctx, cx, baseY, w, h, color1, color2) {
+  const grad = ctx.createLinearGradient(cx - w/2, baseY, cx, baseY - h);
+  grad.addColorStop(0, color1);
+  grad.addColorStop(1, color2);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(cx, baseY - h);
+  ctx.lineTo(cx + w/2, baseY);
+  ctx.lineTo(cx - w/2, baseY);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#4A0A15';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+// ---- PLAYER ----
+function drawPlayer() {
+  if (!player) return;
+  const p = player;
+
+  // Motion trail
+  p.trail.forEach(t => {
+    if (t.life > 0) {
+      const alpha = t.life / 5 * 0.2;
+      ctx.fillStyle = `rgba(255,182,193,${alpha})`;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y - p.h/2, p.w * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+
+  const cx = p.x;
+  const radius = 20;
+  const ballY = p.y - radius; // ball center Y when on ground
+  const bob = p.grounded ? Math.sin(p.animT * 2.5) * 2 : 0;
+
+  ctx.save();
+
+  // Shadow on ground
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath();
+  ctx.ellipse(cx, p.y, radius * 0.7, radius * 0.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.translate(0, bob);
+
+  // Main ball body with gradient
+  const ballGrad = ctx.createRadialGradient(cx - 5, ballY - 6, radius * 0.1, cx, ballY, radius);
+  ballGrad.addColorStop(0, '#FFB6C1');
+  ballGrad.addColorStop(0.7, '#FF69B4');
+  ballGrad.addColorStop(1, '#E0458B');
+  ctx.fillStyle = ballGrad;
+  ctx.beginPath();
+  ctx.arc(cx, ballY, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Ball outline
+  ctx.strokeStyle = '#D04080';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Eyes
+  const eyeY = ballY - 4;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(cx - 7, eyeY, 5.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx + 7, eyeY, 5.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Pupils
+  ctx.fillStyle = '#2D1015';
+  ctx.beginPath();
+  ctx.arc(cx - 6, eyeY, 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx + 8, eyeY, 3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eye shine
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(cx - 5, eyeY - 1.5, 1.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx + 9, eyeY - 1.5, 1.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Cute blush
+  ctx.fillStyle = 'rgba(255,100,120,0.35)';
+  ctx.beginPath();
+  ctx.arc(cx - 12, eyeY + 4, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx + 12, eyeY + 4, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Smile
+  ctx.strokeStyle = '#C04060';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, eyeY + 2, 6, 0.15, Math.PI - 0.15);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+// ---- PARTICLES ----
+function drawParticles() {
+  particles.forEach(pt => {
+    const alpha = pt.life / pt.maxLife;
+    ctx.fillStyle = pt.color.replace(')', `,${alpha})`).replace('rgb', 'rgba');
+    if (pt.color.startsWith('#')) {
+      const r = parseInt(pt.color.slice(1,3), 16);
+      const g = parseInt(pt.color.slice(3,5), 16);
+      const b = parseInt(pt.color.slice(5,7), 16);
+      ctx.fillStyle = `rgba(${r},${g},${b},${alpha})`;
+    }
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, pt.size * alpha, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+// ---- HUD ----
+function drawHUD() {
+  // Level indicator
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  roundRect(ctx, 10, 8, 110, 36, 18);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 14px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`第 ${currentLevel} 关`, 30, 32);
+
+  // Progress bar background
+  const barX = 140, barY = 14, barW = 520, barH = 22;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  roundRect(ctx, barX, barY, barW, barH, 11);
+
+  // Progress bar fill
+  const progress = Math.min(distance / targetDist, 1);
+  if (progress > 0) {
+    const progGrad = ctx.createLinearGradient(barX, 0, barX + barW * progress, 0);
+    progGrad.addColorStop(0, '#FF69B4');
+    progGrad.addColorStop(1, '#FF1493');
+    ctx.fillStyle = progGrad;
+    roundRect(ctx, barX + 2, barY + 2, Math.max((barW - 4) * progress, 8), barH - 4, 9);
+  }
+
+  // Progress text
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 12px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${Math.floor(distance)}m / ${targetDist}m`, barX + barW/2, barY + 16);
+
+  // Score
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  roundRect(ctx, W - 170, 8, 80, 36, 18);
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 14px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${Math.floor(distance)}分`, W - 26, 32);
+
+  // Pause button
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  roundRect(ctx, W - 78, 8, 36, 36, 18);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('⏸', W - 60, 33);
+  // Register pause button
+  buttons.push({ x: W - 78, y: 8, w: 36, h: 36, action: togglePause });
+
+  // Safe zone indicator
+  if (safeZoneTimer > 0) {
+    const szAlpha = Math.min(safeZoneTimer / 30, 1);
+    ctx.fillStyle = `rgba(255,255,255,${szAlpha * 0.8})`;
+    ctx.font = 'bold 16px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('准备...', W/2, H/2 - 20);
+  }
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// ---- MENU SCREENS ----
+function drawMenu() {
+  // Dim overlay
+  ctx.fillStyle = 'rgba(45,16,32,0.85)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Decorative circles
+  for (let i = 0; i < 6; i++) {
+    const dx = 100 + i * 130;
+    const dy = 80 + Math.sin(frameCount * 0.02 + i) * 15;
+    ctx.fillStyle = 'rgba(255,105,180,0.08)';
+    ctx.beginPath();
+    ctx.arc(dx, dy, 40 + i * 10, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Title
+  const titleGrad = ctx.createLinearGradient(W/2 - 150, 0, W/2 + 150, 0);
+  titleGrad.addColorStop(0, '#FF69B4');
+  titleGrad.addColorStop(0.5, '#FFB6C1');
+  titleGrad.addColorStop(1, '#FF1493');
+  ctx.fillStyle = titleGrad;
+  ctx.font = 'bold 54px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.shadowColor = 'rgba(255,20,147,0.5)';
+  ctx.shadowBlur = 15;
+  ctx.fillText('永不言弃', W/2, 125);
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.fillStyle = '#FFD0E0';
+  ctx.font = '16px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText('Never Give Up — 一路向前，永不放弃', W/2, 160);
+
+  // Character preview area - cute ball
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  roundRect(ctx, W/2 - 50, 175, 100, 85, 20);
+  const pbx = W/2, pby = 195;
+  const ballGrad = ctx.createRadialGradient(pbx - 4, pby - 4, 2, pbx, pby, 22);
+  ballGrad.addColorStop(0, '#FFB6C1');
+  ballGrad.addColorStop(0.7, '#FF69B4');
+  ballGrad.addColorStop(1, '#E0458B');
+  ctx.fillStyle = ballGrad;
+  ctx.beginPath();
+  ctx.arc(pbx, pby, 22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#D04080';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  // Eyes
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath(); ctx.arc(pbx - 8, pby - 4, 6, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(pbx + 8, pby - 4, 6, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#2D1015';
+  ctx.beginPath(); ctx.arc(pbx - 7, pby - 4, 3.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(pbx + 9, pby - 4, 3.2, 0, Math.PI*2); ctx.fill();
+  // Smile
+  ctx.strokeStyle = '#C04060';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(pbx, pby + 2, 7, 0.15, Math.PI - 0.15); ctx.stroke();
+  // Blush
+  ctx.fillStyle = 'rgba(255,100,120,0.35)';
+  ctx.beginPath(); ctx.arc(pbx - 14, pby + 2, 4, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(pbx + 14, pby + 2, 4, 0, Math.PI*2); ctx.fill();
+
+  // Start button
+  drawButton(W/2, 290, 240, 52, '🎮  开始游戏', '#FF1493', () => { initLevel(saveData.unlocked); });
+  // Level select button
+  drawButton(W/2, 355, 240, 48, '📋  选择关卡', '#C07088', () => { state = STATE.LEVEL_SELECT; });
+
+  // Footer
+  ctx.fillStyle = '#A07080';
+  ctx.font = '12px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('点击屏幕跳跃 · 支持双击二段跳', W/2, H - 20);
+
+  // Unlocked level info
+  ctx.fillText(`当前进度：已解锁第 ${saveData.unlocked} 关`, W/2, H - 42);
+}
+
+function drawLevelSelect() {
+  ctx.fillStyle = 'rgba(45,16,32,0.9)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#FFB6C1';
+  ctx.font = 'bold 32px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('选择关卡', W/2, 50);
+
+  const cols = 5;
+  const rows = 2;
+  const cellW = 120, cellH = 110;
+  const startX = (W - cols * cellW + (cols - 1) * 20) / 2;
+  const startY = 80;
+  const gapX = cellW + 20;
+  const gapY = cellH + 14;
+
+  for (let i = 0; i < 10; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const bx = startX + col * gapX;
+    const by = startY + row * gapY;
+    const lv = LEVELS[i];
+    const unlocked = i + 1 <= saveData.unlocked;
+    const hasScore = saveData.bestScores[i + 1] !== undefined;
+
+    if (unlocked) {
+      // Level button
+      const grad = ctx.createLinearGradient(bx, by, bx, by + cellH);
+      grad.addColorStop(0, '#FF69B4');
+      grad.addColorStop(1, '#D44880');
+      ctx.fillStyle = grad;
+      roundRect(ctx, bx, by, cellW, cellH, 14);
+
+      // Highlight for current max level
+      if (i + 1 === saveData.unlocked) {
+        ctx.strokeStyle = '#FFD700';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        roundRectStroke(ctx, bx - 2, by - 2, cellW + 4, cellH + 4, 15);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 26px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(i + 1, bx + cellW/2, by + 40);
+
+      ctx.font = '11px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText(lv.name, bx + cellW/2, by + 62);
+
+      if (hasScore) {
+        ctx.fillStyle = '#FFD700';
+        ctx.font = '10px "PingFang SC","Microsoft YaHei",sans-serif';
+        ctx.fillText(`最佳:${saveData.bestScores[i+1]}`, bx + cellW/2, by + 80);
+      }
+
+      // Click area
+      buttons.push({
+        x: bx, y: by, w: cellW, h: cellH,
+        action: (() => { const lid = i + 1; return () => initLevel(lid); })()
+      });
+    } else {
+      // Locked
+      ctx.fillStyle = 'rgba(80,40,60,0.6)';
+      roundRect(ctx, bx, by, cellW, cellH, 14);
+      ctx.strokeStyle = '#6B4A58';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      roundRectStroke(ctx, bx, by, cellW, cellH, 14);
+      ctx.stroke();
+
+      ctx.fillStyle = '#8B6A78';
+      ctx.font = '32px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('🔒', bx + cellW/2, by + 50);
+    }
+  }
+
+  // Back button
+  drawButton(W/2, startY + rows * gapY + 30, 200, 44, '←  返回主菜单', '#A06078', () => { state = STATE.MENU; });
+}
+
+function roundRectStroke(ctx, x, y, w, h, r) {
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawPause() {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 36px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('暂停', W/2, 160);
+
+  drawButton(W/2, 220, 220, 48, '▶  继续游戏', '#FF69B4', togglePause);
+  drawButton(W/2, 280, 220, 48, '🔄  重新开始', '#C07088', () => initLevel(currentLevel));
+  drawButton(W/2, 340, 220, 48, '🏠  返回菜单', '#8B5A70', () => { state = STATE.MENU; });
+}
+
+function drawComplete() {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Celebration particles
+  if (frameCount % 4 === 0 && particles.length < 80) {
+    spawnParticles(W * Math.random(), H * Math.random(), 2, '#FFD700', 3, 40);
+    spawnParticles(W * Math.random(), H * Math.random(), 2, '#FF69B4', 3, 40);
+  }
+
+  const titleGrad = ctx.createLinearGradient(W/2 - 100, 0, W/2 + 100, 0);
+  titleGrad.addColorStop(0, '#FFD700');
+  titleGrad.addColorStop(1, '#FFA500');
+  ctx.fillStyle = titleGrad;
+  ctx.font = 'bold 42px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.shadowColor = 'rgba(255,215,0,0.6)';
+  ctx.shadowBlur = 12;
+  ctx.fillText('🎉 过关！', W/2, 125);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '20px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText(LEVELS[currentLevel-1].name, W/2, 165);
+
+  // Score
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 28px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText(`得分：${Math.floor(distance)}`, W/2, 215);
+
+  // Best score
+  const best = saveData.bestScores[currentLevel] || 0;
+  ctx.fillStyle = '#FFD0E0';
+  ctx.font = '16px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText(`最佳记录：${Math.max(best, Math.floor(distance))}`, W/2, 248);
+
+  const btnY = 290;
+  if (currentLevel < 10) {
+    drawButton(W/2, btnY, 240, 48, '▶  下一关', '#FF1493', () => initLevel(currentLevel + 1));
+    drawButton(W/2, btnY + 56, 240, 44, '📋  选择关卡', '#C07088', () => { state = STATE.LEVEL_SELECT; });
+    drawButton(W/2, btnY + 108, 240, 44, '🏠  返回菜单', '#8B5A70', () => { state = STATE.MENU; });
+  } else {
+    // Beat the game!
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 22px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('🏆 恭喜通关全部关卡！🏆', W/2, btnY - 15);
+    drawButton(W/2, btnY + 30, 240, 48, '📋  选择关卡', '#C07088', () => { state = STATE.LEVEL_SELECT; });
+    drawButton(W/2, btnY + 86, 240, 44, '🏠  返回菜单', '#8B5A70', () => { state = STATE.MENU; });
+  }
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#FF6B8A';
+  ctx.font = 'bold 40px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('失败了', W/2, 140);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '18px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText(LEVELS[currentLevel-1].name, W/2, 175);
+
+  ctx.fillStyle = '#FFD0E0';
+  ctx.font = 'bold 24px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillText(`跑了 ${Math.floor(distance)}m`, W/2, 218);
+
+  const best = saveData.bestScores[currentLevel] || 0;
+  ctx.fillText(`最佳：${Math.max(best, Math.floor(distance))}m`, W/2, 248);
+
+  drawButton(W/2, 290, 220, 48, '🔄  再来一次', '#FF1493', () => initLevel(currentLevel));
+  drawButton(W/2, 348, 220, 44, '📋  选择关卡', '#C07088', () => { state = STATE.LEVEL_SELECT; });
+  drawButton(W/2, 400, 220, 44, '🏠  返回菜单', '#8B5A70', () => { state = STATE.MENU; });
+}
+
+// ---- BUTTON HELPER ----
+function drawButton(cx, cy, w, h, text, color, action) {
+  const x = cx - w/2, y = cy - h/2;
+  const grad = ctx.createLinearGradient(x, y, x, y + h);
+  grad.addColorStop(0, color);
+  grad.addColorStop(1, shadeColor(color, -30));
+  ctx.fillStyle = grad;
+  roundRect(ctx, x, y, w, h, h/2);
+
+  // Highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  roundRect(ctx, x, y, h, h, h/2);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 18px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(text, cx, cy + 6);
+
+  buttons.push({ x, y, w, h, action });
+}
+
+function shadeColor(color, percent) {
+  const num = parseInt(color.replace('#',''), 16);
+  const amt = Math.round(2.55 * percent);
+  const R = Math.max(0, Math.min(255, (num >> 16) + amt));
+  const G = Math.max(0, Math.min(255, (num >> 8 & 0x00FF) + amt));
+  const B = Math.max(0, Math.min(255, (num & 0x0000FF) + amt));
+  return `#${(1 << 24 | R << 16 | G << 8 | B).toString(16).slice(1)}`;
+}
+
+// ============ GAME LOOP ============
+function gameLoop() {
+  update();
+  render();
+
+  // Update particles in complete/gameover states too
+  if (state === STATE.COMPLETE || state === STATE.GAMEOVER) {
+    frameCount++;
+    particles.forEach(pt => { pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.1; pt.life--; });
+    particles = particles.filter(pt => pt.life > 0);
+    if (shakeTimer > 0) shakeTimer--;
+    if (flashAlpha > 0) flashAlpha -= 0.03;
+  }
+  if (state === STATE.MENU || state === STATE.LEVEL_SELECT) {
+    frameCount++;
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+// ============ INIT ============
+function init() {
+  player = createPlayer();
+  obstacles = [];
+  particles = [];
+  bgElements = generateBgElements();
+  state = STATE.MENU;
+  buttons = [];
+}
+init();
+gameLoop();
+
+// Log info
+console.log('🎮 永不言弃 - Never Give Up');
+console.log('📱 专为iPhone设计的横版跑酷游戏');
+console.log('🎀 粉红主题 | 10个关卡 | 存档系统');
+console.log('🖱️ 点击屏幕跳跃 | 支持二段跳');
+console.log('⌨️ 键盘：空格/↑/W 跳跃 | Esc/P 暂停');
+console.log(`🔓 当前解锁：第 ${saveData.unlocked} 关`);
+</script>
+</body>
+</html>
